@@ -576,6 +576,12 @@ button { font: inherit; }
     historyMax:  6,
     defaultCover: "https://i.imgur.com/snNYVIH.png"
   };
+
+  // Mount exacto que se reproduce (ej. "/conexzion.mp3"): el status-json
+  // expone varios mounts y hay que leer oyentes/metadatos del correcto.
+  var STREAM_MOUNT = (function () {
+    try { return new URL(CONFIG.streamUrl, location.href).pathname; } catch (e) { return ""; }
+  })();
   /* ================================================= */
 
   var $ = function (id) { return document.getElementById(id); };
@@ -688,43 +694,45 @@ button { font: inherit; }
 
   // Búsqueda Inteligente Multi-API
   function fetchTrackCover(artist, title, callback) {
-    if (!artist || !title || artist === CONFIG.stationName) {
-      return callback(FALLBACK_COVER);
-    }
+    if (!title) return callback(FALLBACK_COVER);
 
-    var key = (artist + "|||" + title).toLowerCase().trim();
+    var hasArtist = !!artist && artist !== CONFIG.stationName;
+    var key = ((hasArtist ? artist : "") + "|||" + title).toLowerCase().trim();
     if (coverCache[key]) {
       return callback(coverCache[key]);
     }
 
-    var cleanA = cleanText(artist);
-    var cleanT = cleanText(title);
-    var fullQuery = (cleanA + " " + (cleanT || title)).trim();
+    var cleanA = hasArtist ? cleanText(artist) : "";
+    var cleanT = cleanText(title) || title;
+    var fullQuery = (cleanA + " " + cleanT).trim();
 
-    // 1. Apple Music con Artista + Título
+    var tryDeezer = function () {
+      // 3. Deezer API (JSONP) como respaldo
+      queryDeezerAPI(fullQuery, function (art3) {
+        if (art3) {
+          saveCache(key, art3);
+          return callback(art3);
+        }
+        // Fallback por defecto
+        callback(FALLBACK_COVER);
+      });
+    };
+
+    // 1. Apple Music con Artista + Título (o solo Título si no hay artista)
     queryAppleAPI(fullQuery, function (art1) {
       if (art1) {
         saveCache(key, art1);
         return callback(art1);
       }
+      if (fullQuery === cleanT) return tryDeezer();
 
       // 2. Apple Music solo con Título
-      queryAppleAPI(cleanT || title, function (art2) {
+      queryAppleAPI(cleanT, function (art2) {
         if (art2) {
           saveCache(key, art2);
           return callback(art2);
         }
-
-        // 3. Deezer API (JSONP) como respaldo
-        queryDeezerAPI(fullQuery, function (art3) {
-          if (art3) {
-            saveCache(key, art3);
-            return callback(art3);
-          }
-
-          // Fallback por defecto
-          callback(FALLBACK_COVER);
-        });
+        tryDeezer();
       });
     });
   }
@@ -1043,44 +1051,66 @@ button { font: inherit; }
   }
 
   /* ---------- Metadatos en Vivo (Icecast status-json) ---------- */
+  function pickSource(list) {
+    if (!list || !list.length) return null;
+    var alive = list.filter(function (s) { return s && s.listenurl; });
+
+    // 1. El mount exacto que se está reproduciendo (ej. /conexzion.mp3)
+    if (STREAM_MOUNT && STREAM_MOUNT.length > 1) {
+      var exact = alive.filter(function (s) {
+        return s.listenurl.indexOf(STREAM_MOUNT) > -1;
+      })[0];
+      if (exact) return exact;
+    }
+    // 2. Cualquier mount de la emisora
+    return alive.filter(function (s) {
+      return /conexzion|\/stream|\/cxz/i.test(s.listenurl);
+    })[0] || alive[0] || list[0] || null;
+  }
+
   function updateMetadata(data) {
     if (!data || !data.icestats) return;
     var src = data.icestats.source;
-    var list = src ? (Array.isArray(src) ? src : [src]) : [];
-    var source = list.filter(function (s) {
-      return s && s.listenurl && /conexzion|\/stream|\/cxz/i.test(s.listenurl);
-    })[0] || list[0] || null;
+    var source = pickSource(src ? (Array.isArray(src) ? src : [src]) : []);
+    if (!source) {
+      el.listeners.textContent = "";
+      return;
+    }
 
-    if (!source) return;
+    $("station").textContent = CONFIG.stationName;
 
-    var rawTitle = source.title || "";
+    // Oyentes del mismo mount que se reproduce
+    var l = source.listeners;
+    if (l !== undefined && l !== null && !isNaN(Number(l))) {
+      l = Number(l);
+      el.listeners.textContent = " · " + l + (l === 1 ? " oyente" : " oyentes");
+    } else {
+      el.listeners.textContent = "";
+    }
+
+    var rawTitle = fixEncoding((source.title || "").trim());
     var parsed = parseSongRaw(rawTitle);
+    var hasSong = rawTitle !== "" && parsed.title !== CONFIG.slogan;
 
-    var stationName = (source.server_name && !/^unspecified/i.test(source.server_name))
-      ? source.server_name
-      : CONFIG.stationName;
-    $("station").textContent = stationName;
-    el.title.textContent = parsed.title;
-    el.artist.textContent = parsed.artist;
-
-    var l = source.listeners != null ? source.listeners : null;
-    el.listeners.textContent = l != null ? " · " + l + (l === 1 ? " oyente" : " oyentes") : "";
+    // Si el servidor se reinicia sin metadatos, conserva la última canción mostrada
+    if (hasSong) {
+      el.title.textContent = parsed.title;
+      el.artist.textContent = parsed.artist;
+    }
 
     if (state.playing && audio.readyState >= 3) {
       setStatus("Al aire", true);
     }
 
     // Si cambió la canción o es la primera carga
-    if (rawTitle !== state.currentRaw) {
+    if (hasSong && rawTitle !== state.currentRaw) {
       state.currentRaw = rawTitle;
 
-      if (parsed.title && parsed.title !== CONFIG.slogan) {
-        fetchTrackCover(parsed.artist, parsed.title, function (artUrl) {
-          setCover(artUrl);
-          addSongToHistory(parsed.artist, parsed.title, artUrl);
-          updateMediaSession(stationName, parsed.title, parsed.artist, artUrl);
-        });
-      }
+      fetchTrackCover(parsed.artist, parsed.title, function (artUrl) {
+        setCover(artUrl);
+        addSongToHistory(parsed.artist, parsed.title, artUrl);
+        updateMediaSession(CONFIG.stationName, parsed.title, parsed.artist, artUrl);
+      });
     }
   }
 
